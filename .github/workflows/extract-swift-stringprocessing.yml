@@ -8,44 +8,122 @@ permissions:
 
 jobs:
   extract:
-    name: Extract Xcode 16.4 iPhoneOS runtime
+    name: Locate iPhoneOS Swift runtime
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: Select Xcode 16.4
+      - name: Select Xcode 16.4 and report toolchain paths
         shell: bash
         run: |
           set -euo pipefail
-          sudo xcode-select --switch /Applications/Xcode_16.4.app/Contents/Developer
+          XCODE_APP="/Applications/Xcode_16.4.app"
+          if [[ ! -d "$XCODE_APP/Contents/Developer" ]]; then
+            echo "Xcode 16.4 was not found at $XCODE_APP"
+            ls -ld /Applications/Xcode*.app 2>/dev/null || true
+            exit 1
+          fi
+          sudo xcode-select --switch "$XCODE_APP/Contents/Developer"
+          echo "--- Xcode ---"
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
+          echo "--- Developer directory ---"
+          xcode-select -p
+          echo "--- Swift compiler ---"
+          xcrun --find swift
+          echo "--- iPhoneOS SDK ---"
+          xcrun --sdk iphoneos --show-sdk-path
+          echo "--- Candidate Swift library directories ---"
+          DEVELOPER_DIR="$(xcode-select -p)"
+          TOOLCHAIN="$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain"
+          for dir in \
+            "$TOOLCHAIN/usr/lib/swift/iphoneos" \
+            "$TOOLCHAIN/usr/lib/swift-5.0/iphoneos" \
+            "$(xcrun --sdk iphoneos --show-sdk-path)/usr/lib/swift"; do
+            if [[ -e "$dir" ]]; then
+              ls -ld "$dir"
+              ls -la "$dir" | grep -i 'StringProcessing\|RegexParser' || true
+            else
+              echo "Not present: $dir"
+            fi
+          done
 
-      - name: Copy and inspect arm64-compatible Swift runtime
+      - name: Find and validate the device runtime
         shell: bash
         run: |
           set -euo pipefail
-          TOOLCHAIN="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain"
-          SWIFT_IOS_DIR="$TOOLCHAIN/usr/lib/swift/iphoneos"
-          LIB="$SWIFT_IOS_DIR/libswift_StringProcessing.dylib"
+          DEVELOPER_DIR="$(xcode-select -p)"
+          TOOLCHAIN="$DEVELOPER_DIR/Toolchains/XcodeDefault.xctoolchain"
+          PLATFORM_DIR="$DEVELOPER_DIR/Platforms/iPhoneOS.platform"
+          LIBNAME="libswift_StringProcessing.dylib"
+          mkdir -p dist
+          FOUND=""
 
-          if [[ ! -f "$LIB" ]]; then
-            echo "Expected runtime not found at: $LIB"
-            echo "Searching this Xcode toolchain instead:"
-            find "$TOOLCHAIN/usr/lib/swift" -type f -name 'libswift_StringProcessing.dylib' -print
+          # Search both current and legacy Swift library layouts. -L is
+          # important because some Xcode platform directories are symlinks.
+          SEARCH_ROOTS=()
+          [[ -d "$TOOLCHAIN/usr/lib" ]] && SEARCH_ROOTS+=("$TOOLCHAIN/usr/lib")
+          [[ -d "$PLATFORM_DIR" ]] && SEARCH_ROOTS+=("$PLATFORM_DIR")
+
+          echo "Searching for $LIBNAME under:"
+          printf '  %s\n' "${SEARCH_ROOTS[@]}"
+          while IFS= read -r -d '' candidate; do
+            case "$candidate" in
+              *iphonesimulator*|*appletvsimulator*|*watchsimulator*|*macosx*)
+                echo "Skipping non-device candidate: $candidate"
+                continue
+                ;;
+            esac
+            desc="$(/usr/bin/file -b "$candidate" 2>/dev/null || true)"
+            if [[ "$desc" != *"Mach-O"* ]]; then
+              echo "Skipping non-Mach-O SDK stub/resource: $candidate ($desc)"
+              continue
+            fi
+            archs="$(xcrun lipo -archs "$candidate" 2>/dev/null || true)"
+            if [[ " $archs " != *" arm64 "* ]]; then
+              echo "Skipping candidate without arm64: $candidate ($archs)"
+              continue
+            fi
+            build_info="$(xcrun vtool -show-build "$candidate" 2>&1 || true)"
+            if printf '%s' "$build_info" | grep -q 'IOSSIMULATOR'; then
+              echo "Skipping iOS Simulator binary: $candidate"
+              continue
+            fi
+            # Prefer a path explicitly marked iphoneos. If the platform metadata
+            # is present, require the iOS device platform rather than accepting
+            # a macOS/other-platform binary that happens to contain arm64.
+            if [[ "$candidate" != *iphoneos* ]] && ! printf '%s' "$build_info" | grep -Eq 'platform IOS([[:space:]]|$)'; then
+              echo "Skipping candidate whose iOS-device platform could not be confirmed: $candidate"
+              continue
+            fi
+            FOUND="$candidate"
+            echo "Selected candidate: $FOUND"
+            echo "$desc"
+            echo "Architectures: $archs"
+            printf '%s\n' "$build_info" | tee dist/build-version.txt
+            break
+          done < <(find -L "${SEARCH_ROOTS[@]}" -type f -name "$LIBNAME" -print0 2>/dev/null)
+
+          if [[ -z "$FOUND" ]]; then
+            echo "ERROR: No arm64 iOS-device Mach-O $LIBNAME was found in this Xcode installation."
+            echo "A .tbd SDK stub is not sufficient; this workflow needs the actual dylib."
+            echo "All paths matching the library name anywhere in the selected Xcode bundle:"
+            find -L "$DEVELOPER_DIR" -name "$LIBNAME" -print 2>/dev/null || true
+            echo "Also checking the legacy Swift runtime directory explicitly:"
+            ls -la "$TOOLCHAIN/usr/lib/swift-5.0/iphoneos" 2>/dev/null || true
             exit 1
           fi
 
-          mkdir -p dist
-          cp "$LIB" dist/libswift_StringProcessing.dylib
-          file dist/libswift_StringProcessing.dylib | tee dist/file-info.txt
-          xcrun lipo -info dist/libswift_StringProcessing.dylib | tee dist/architecture.txt
-          xcrun vtool -show-build dist/libswift_StringProcessing.dylib | tee dist/build-version.txt
-          shasum -a 256 dist/libswift_StringProcessing.dylib | tee dist/SHA256SUMS.txt
+          cp "$FOUND" "dist/$LIBNAME"
+          printf '%s\n' "$FOUND" > dist/source-path.txt
+          /usr/bin/file "dist/$LIBNAME" | tee dist/file-info.txt
+          xcrun lipo -info "dist/$LIBNAME" | tee dist/architecture.txt
+          xcrun otool -L "dist/$LIBNAME" | tee dist/dependencies.txt
+          shasum -a 256 "dist/$LIBNAME" | tee dist/SHA256SUMS.txt
 
       - name: Upload runtime artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: swift-stringprocessing-iphoneos-xcode16.4
+          name: swift-stringprocessing-iphoneos-xcode16.4-v2
           path: dist/
           if-no-files-found: error
           retention-days: 7
