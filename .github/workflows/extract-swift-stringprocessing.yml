@@ -1,0 +1,51 @@
+name: Extract iOS StringProcessing Runtime
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    name: Extract Xcode 16.4 iPhoneOS runtime
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Select Xcode 16.4
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo xcode-select --switch /Applications/Xcode_16.4.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Copy and inspect arm64-compatible Swift runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain"
+          SWIFT_IOS_DIR="$TOOLCHAIN/usr/lib/swift/iphoneos"
+          LIB="$SWIFT_IOS_DIR/libswift_StringProcessing.dylib"
+
+          if [[ ! -f "$LIB" ]]; then
+            echo "Expected runtime not found at: $LIB"
+            echo "Searching this Xcode toolchain instead:"
+            find "$TOOLCHAIN/usr/lib/swift" -type f -name 'libswift_StringProcessing.dylib' -print
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "$LIB" dist/libswift_StringProcessing.dylib
+          file dist/libswift_StringProcessing.dylib | tee dist/file-info.txt
+          xcrun lipo -info dist/libswift_StringProcessing.dylib | tee dist/architecture.txt
+          xcrun vtool -show-build dist/libswift_StringProcessing.dylib | tee dist/build-version.txt
+          shasum -a 256 dist/libswift_StringProcessing.dylib | tee dist/SHA256SUMS.txt
+
+      - name: Upload runtime artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: swift-stringprocessing-iphoneos-xcode16.4
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
